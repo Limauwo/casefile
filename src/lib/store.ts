@@ -1,6 +1,8 @@
 import { writable, get } from 'svelte/store';
 import { browser } from '$app/environment';
-import { localStoreService } from './storage';
+import type { User } from '@supabase/supabase-js';
+import { localStoreService, type StorageData } from './storage';
+import { supabase } from './supabase';
 
 export type Priority = 'low' | 'medium' | 'high' | 'critical';
 export type Status = 'open' | 'in_progress' | 'closed';
@@ -81,6 +83,16 @@ export const notes = writable<Note[]>(initialNotes);
 export const searchQuery = writable<string>('');
 export const filterStatus = writable<Status | 'all'>('all');
 export const filterPriority = writable<Priority | 'all'>('all');
+export const authUser = writable<User | null>(null);
+export const authReady = writable(false);
+export const syncError = writable<string | null>(null);
+export const isSyncing = writable(false);
+
+let activeUserId: string | null = null;
+let authSubscription: { unsubscribe: () => void } | null = null;
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+let saveQueue = Promise.resolve();
+let autoSaveRegistered = false;
 
 // Helper to log activities
 function logActivity(action: Activity['action'], description: string, relatedCaseId?: string) {
@@ -225,44 +237,270 @@ export function deleteNote(id: string) {
 }
 
 
+function setupAutoSave() {
+  if (autoSaveRegistered) return;
+  autoSaveRegistered = true;
+  cases.subscribe(saveState);
+  activities.subscribe(saveState);
+  notes.subscribe(saveState);
+}
+
+function resetUserData() {
+  cases.set([]);
+  activities.set([]);
+  notes.set([]);
+  isInitialized.set(false);
+}
+
+function isUuid(value: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function normalizeLocalData(data: StorageData): StorageData {
+  const caseIds = new Map(data.cases.map(item => [
+    item.id,
+    isUuid(item.id) ? item.id : crypto.randomUUID()
+  ]));
+  const noteIds = new Map(data.notes.map(item => [
+    item.id,
+    isUuid(item.id) ? item.id : crypto.randomUUID()
+  ]));
+  const activityIds = new Map(data.activities.map(item => [
+    item.id,
+    isUuid(item.id) ? item.id : crypto.randomUUID()
+  ]));
+
+  return {
+    cases: data.cases.map(item => ({ ...item, id: caseIds.get(item.id)! })),
+    activities: data.activities.map(item => ({
+      ...item,
+      id: activityIds.get(item.id)!,
+      relatedCaseId: item.relatedCaseId
+        ? caseIds.get(item.relatedCaseId)
+        : undefined
+    })),
+    notes: data.notes.map(item => ({
+      ...item,
+      id: noteIds.get(item.id)!,
+      relatedCaseId: item.relatedCaseId
+        ? caseIds.get(item.relatedCaseId)
+        : undefined,
+      parentNoteIds: item.parentNoteIds
+        ?.map(id => noteIds.get(id))
+        .filter((id): id is string => Boolean(id))
+    }))
+  };
+}
+
+function applyUserData(data: StorageData) {
+  cases.set(data.cases);
+  activities.set(data.activities);
+  notes.set(data.notes);
+}
+
+async function loadUserData(userId: string) {
+  if (!supabase) return;
+  isInitialized.set(false);
+  syncError.set(null);
+
+  const [caseResult, activityResult, noteResult] = await Promise.all([
+    supabase.from('cases').select('*').order('created_at', { ascending: false }),
+    supabase.from('activities').select('*').order('occurred_at', { ascending: false }),
+    supabase.from('notes').select('*').order('created_at', { ascending: false })
+  ]);
+  if (caseResult.error) throw caseResult.error;
+  if (activityResult.error) throw activityResult.error;
+  if (noteResult.error) throw noteResult.error;
+
+  let data: StorageData = {
+    cases: caseResult.data.map(row => ({
+      id: row.id,
+      caseNumber: row.case_number,
+      title: row.title,
+      description: row.description ?? undefined,
+      status: row.status,
+      priority: row.priority,
+      dueDate: row.due_date ?? undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      completedAt: row.completed_at ?? undefined
+    })),
+    activities: activityResult.data.map(row => ({
+      id: row.id,
+      timestamp: row.occurred_at,
+      action: row.action,
+      description: row.description,
+      relatedCaseId: row.related_case_id ?? undefined
+    })),
+    notes: noteResult.data.map(row => ({
+      id: row.id,
+      title: row.title,
+      content: row.content,
+      relatedCaseId: row.related_case_id ?? undefined,
+      parentNoteIds: row.parent_note_ids ?? [],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      positionX: row.position_x,
+      positionY: row.position_y
+    }))
+  };
+
+  if (!data.cases.length && !data.activities.length && !data.notes.length) {
+    const localData = localStoreService.loadData();
+    if (localData && (localData.cases.length || localData.activities.length || localData.notes.length)) {
+      data = normalizeLocalData(localData);
+      const { error } = await supabase.rpc('save_casefile_state', {
+        p_cases: data.cases,
+        p_activities: data.activities,
+        p_notes: data.notes
+      });
+      if (error) throw error;
+      if (activeUserId === userId) localStoreService.clearData();
+    }
+  }
+
+  if (activeUserId !== userId) return;
+  applyUserData(data);
+  isInitialized.set(true);
+  setupAutoSave();
+}
+
+async function handleAuthChange(user: User | null) {
+  if (!user) {
+    activeUserId = null;
+    authUser.set(null);
+    resetUserData();
+    authReady.set(true);
+    syncError.set(null);
+    return;
+  }
+
+  if (activeUserId === user.id && get(isInitialized)) return;
+  activeUserId = user.id;
+  authUser.set(user);
+
+  try {
+    await loadUserData(user.id);
+  } catch (error) {
+    console.error('Failed to load account data:', error);
+    syncError.set(`Could not load your account data: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    authReady.set(true);
+  }
+}
+
 // Storage Initialization
 export function initializeStore() {
   if (!browser) return;
-  
-  const savedData = localStoreService.loadData();
-  if (savedData) {
-    cases.set(savedData.cases);
-    activities.set(savedData.activities);
-    notes.set(savedData.notes);
+
+  if (!supabase) {
+    const savedData = localStoreService.loadData();
+    if (savedData) applyUserData(savedData);
+    authReady.set(true);
+    isInitialized.set(true);
+    setupAutoSave();
+    return;
   }
-  
-  isInitialized.set(true);
-  
-  // Setup auto-save listener that aggregates all stores
-  cases.subscribe(() => saveState());
-  activities.subscribe(() => saveState());
-  notes.subscribe(() => saveState());
+
+  if (authSubscription) return;
+  authSubscription = supabase.auth.onAuthStateChange((_event, session) => {
+    setTimeout(() => {
+      void handleAuthChange(session?.user ?? null);
+    }, 0);
+  }).data.subscription;
 }
 
-let saveTimeout: any;
+export async function reloadUserData() {
+  if (!activeUserId) return;
+  try {
+    await loadUserData(activeUserId);
+  } catch (error) {
+    console.error('Failed to reload account data:', error);
+    syncError.set(`Could not load your account data: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+export async function signIn(email: string, password: string) {
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) throw error;
+}
+
+export async function signUp(email: string, password: string) {
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { error } = await supabase.auth.signUp({ email, password });
+  if (error) throw error;
+}
+
+export async function signOut() {
+  if (!supabase) return;
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+  }
+  if (activeUserId && get(isInitialized)) {
+    await enqueueSnapshot(activeUserId, getCurrentData());
+    const error = get(syncError);
+    if (error) throw new Error(error);
+  }
+  const { error } = await supabase.auth.signOut();
+  if (error) throw error;
+}
+
+function getCurrentData(): StorageData {
+  return {
+    cases: get(cases),
+    activities: get(activities),
+    notes: get(notes)
+  };
+}
+
+function enqueueSnapshot(userId: string, data: StorageData) {
+  const client = supabase;
+  if (!client) return Promise.resolve();
+
+  saveQueue = saveQueue.then(async () => {
+    if (activeUserId !== userId) return;
+    isSyncing.set(true);
+    try {
+      const { error } = await client.rpc('save_casefile_state', {
+        p_cases: data.cases,
+        p_activities: data.activities,
+        p_notes: data.notes
+      });
+      if (error) throw error;
+      syncError.set(null);
+    } finally {
+      isSyncing.set(false);
+    }
+  }).catch(error => {
+    console.error('Failed to sync account data:', error);
+    syncError.set(`Could not save your changes: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  return saveQueue;
+}
+
 function saveState() {
-  if (!browser) return;
-  // Debounce saving to prevent thrashing
-  clearTimeout(saveTimeout);
-  saveTimeout = setTimeout(() => {
-    localStoreService.saveData({
-      cases: get(cases),
-      activities: get(activities),
-      notes: get(notes)
-    });
+  if (!browser || !get(isInitialized)) return;
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = undefined;
+    if (!get(isInitialized)) return;
+    const data = getCurrentData();
+
+    if (!supabase || !activeUserId) {
+      localStoreService.saveData(data);
+      return;
+    }
+
+    void enqueueSnapshot(activeUserId, data);
   }, 300);
 }
 
 export function clearAllData() {
   if (!browser) return;
   const emptyData = { cases: [], activities: [], notes: [] };
-  localStoreService.saveData(emptyData);
-  cases.set(emptyData.cases);
-  activities.set(emptyData.activities);
-  notes.set(emptyData.notes);
+  if (!supabase || !activeUserId) localStoreService.saveData(emptyData);
+  syncError.set(null);
+  applyUserData(emptyData);
 }

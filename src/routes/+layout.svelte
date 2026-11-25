@@ -12,6 +12,7 @@
     Map,
     Menu,
     X as XIcon,
+    LogOut,
   } from "lucide-svelte";
   import {
     searchQuery,
@@ -19,8 +20,18 @@
     filterPriority,
     clearAllData,
     initializeStore,
+    isInitialized,
+    authReady,
+    authUser,
+    syncError,
+    isSyncing,
+    signIn,
+    signUp,
+    signOut,
+    reloadUserData,
   } from "$lib/store";
   import type { Status } from "$lib/store";
+  import { isSupabaseConfigured } from "$lib/supabase";
   import { onMount } from "svelte";
   import { page } from "$app/stores";
   import { goto } from "$app/navigation";
@@ -34,6 +45,12 @@
   let showSettingsModal = false;
   let showMobileMenu = false;
   let showDesktopSidebar = true;
+  let email = "";
+  let password = "";
+  let authMode: "sign_in" | "sign_up" = "sign_in";
+  let authBusy = false;
+  let authError = "";
+  let authNotice = "";
 
   function filterAndGo(status: Status | "all") {
     $filterStatus = status;
@@ -45,6 +62,34 @@
     initializeStore();
   });
 
+  async function submitAuth(event: SubmitEvent) {
+    event.preventDefault();
+    authBusy = true;
+    authError = "";
+    authNotice = "";
+
+    try {
+      if (authMode === "sign_up") {
+        await signUp(email.trim(), password);
+        authNotice = "Account created. Check your email if confirmation is enabled, then sign in.";
+      } else {
+        await signIn(email.trim(), password);
+      }
+    } catch (error) {
+      authError = error instanceof Error ? error.message : String(error);
+    } finally {
+      authBusy = false;
+    }
+  }
+
+  async function handleSignOut() {
+    try {
+      await signOut();
+    } catch (error) {
+      syncError.set(`Could not sign out: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   $: breadcrumb = (() => {
     if (routePath === "/") return "command-center";
     if (routePath === "/evidence-board") return "evidence-board";
@@ -55,6 +100,85 @@
   })();
 </script>
 
+{#if isSupabaseConfigured && (!$authReady || (!!$authUser && !$isInitialized))}
+  <div class="min-h-screen bg-background flex items-center justify-center p-6">
+    <div class="w-full max-w-md border border-border bg-surface p-8 text-center">
+      <Shield size={32} class="text-accent mx-auto mb-4" />
+      <h1 class="font-mono font-bold text-xl tracking-wider text-primary">CASEFILE</h1>
+      <p class="font-mono text-xs text-secondary tracking-widest mt-1 mb-6">SECURE DATA LINK</p>
+      {#if $syncError}
+        <div role="alert" class="text-sm text-accent mb-5">
+          {$syncError}
+          <button on:click={reloadUserData} class="underline ml-2">Retry</button>
+        </div>
+      {:else}
+        <p class="text-sm text-secondary">Connecting to your account...</p>
+      {/if}
+    </div>
+  </div>
+{:else if isSupabaseConfigured && !$authUser}
+  <div class="min-h-screen bg-background flex items-center justify-center p-6">
+    <form
+      on:submit={submitAuth}
+      class="w-full max-w-md border border-border bg-surface p-8"
+    >
+      <div class="text-center mb-8">
+        <Shield size={32} class="text-accent mx-auto mb-4" />
+        <h1 class="font-mono font-bold text-xl tracking-wider text-primary">CASEFILE</h1>
+        <p class="font-mono text-xs text-secondary tracking-widest mt-1">AUTHORIZED ACCESS ONLY</p>
+      </div>
+
+      <h2 class="font-mono text-lg text-primary mb-5">
+        {authMode === "sign_in" ? "SIGN IN" : "CREATE ACCOUNT"}
+      </h2>
+      <label class="block text-xs font-mono text-secondary mb-2" for="account-email">EMAIL</label>
+      <input
+        id="account-email"
+        type="email"
+        autocomplete="email"
+        bind:value={email}
+        required
+        class="w-full bg-background border border-border text-primary px-3 py-2 mb-4 focus:outline-none focus:border-accent"
+      />
+      <label class="block text-xs font-mono text-secondary mb-2" for="account-password">PASSWORD</label>
+      <input
+        id="account-password"
+        type="password"
+        autocomplete={authMode === "sign_in" ? "current-password" : "new-password"}
+        bind:value={password}
+        minlength="6"
+        required
+        class="w-full bg-background border border-border text-primary px-3 py-2 mb-5 focus:outline-none focus:border-accent"
+      />
+
+      {#if authError}
+        <p role="alert" class="text-sm text-accent mb-4">{authError}</p>
+      {/if}
+      {#if authNotice}
+        <p role="status" class="text-sm text-status mb-4">{authNotice}</p>
+      {/if}
+
+      <button
+        type="submit"
+        disabled={authBusy}
+        class="w-full bg-accent hover:bg-accent/90 disabled:opacity-50 text-primary px-4 py-2 font-mono text-sm"
+      >
+        {authBusy ? "PLEASE WAIT..." : authMode === "sign_in" ? "SIGN IN" : "CREATE ACCOUNT"}
+      </button>
+      <button
+        type="button"
+        on:click={() => {
+          authMode = authMode === "sign_in" ? "sign_up" : "sign_in";
+          authError = "";
+          authNotice = "";
+        }}
+        class="w-full text-secondary hover:text-primary mt-5 text-sm"
+      >
+        {authMode === "sign_in" ? "Need an account? Create one" : "Already registered? Sign in"}
+      </button>
+    </form>
+  </div>
+{:else}
 <div class="flex h-screen overflow-hidden bg-background">
   <!-- Sidebar (desktop) -->
   {#if showDesktopSidebar}
@@ -230,6 +354,21 @@
             <div class="w-2 h-2 rounded-full bg-status animate-pulse"></div>
             <span class="text-xs font-mono text-status">SYS.ONLINE</span>
           </div>
+          {#if isSupabaseConfigured}
+            <div class="text-xs font-mono text-status">
+              {$isSyncing ? "SYNCING..." : "CLOUD SYNC"}
+            </div>
+            <button
+              on:click={handleSignOut}
+              class="flex items-center gap-1 text-xs font-mono text-secondary hover:text-primary"
+              aria-label="Sign out"
+              title="Sign out"
+            >
+              <LogOut size={14} /> SIGN OUT
+            </button>
+          {:else}
+            <span class="text-xs font-mono text-accent">LOCAL ONLY</span>
+          {/if}
         </div>
       </div>
     </header>
@@ -343,6 +482,18 @@
 
     <!-- Page Content -->
     <div class="flex-1 overflow-auto p-4 lg:p-8">
+      {#if !isSupabaseConfigured}
+        <div class="mb-5 border border-accent/50 bg-surface px-4 py-3 text-sm text-secondary">
+          <span class="font-mono text-accent">LOCAL MODE:</span>
+          Backend belum dikonfigurasi. Progress hanya tersimpan di browser ini.
+          Isi <code>PUBLIC_SUPABASE_URL</code> dan <code>PUBLIC_SUPABASE_ANON_KEY</code> untuk mengaktifkan akun dan cloud sync.
+        </div>
+      {/if}
+      {#if $syncError}
+        <div role="alert" class="mb-5 border border-accent bg-surface px-4 py-3 text-sm text-accent">
+          {$syncError}
+        </div>
+      {/if}
       <slot />
     </div>
   </main>
@@ -361,9 +512,9 @@
         SYSTEM PURGE
       </h3>
       <p class="text-sm text-secondary mb-6">
-        This permanently deletes all cases, notes, and activity history from
-        this browser. The terminal will be left completely empty. This action
-        cannot be undone.
+        This permanently deletes all cases, notes, and activity history
+        {isSupabaseConfigured ? " from your account" : " from this browser"}.
+        This action cannot be undone.
       </p>
 
       <div class="flex gap-4 justify-center">
@@ -385,4 +536,5 @@
       </div>
     </div>
   </div>
+{/if}
 {/if}
